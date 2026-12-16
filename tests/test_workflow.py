@@ -10,7 +10,7 @@ class WorkflowTests(unittest.TestCase):
             p=pathlib.Path(d); (p/'.workflow').mkdir(); (p/'.workflow'/'task-template.md').write_text('ID {{TASK_ID}} {{TITLE}} {{DATE}}')
             self.run_cmd(d,'init'); self.assertIn('task-001',self.run_cmd(d,'new','Demo').stdout)
             self.assertNotEqual(self.run_cmd(d,'transition','task-001','IMPLEMENTING',ok=False).returncode,0)
-            self.run_cmd(d,'mode','task-001','full')
+            self.run_cmd(d,'mode','task-001','full'); self.run_cmd(d,'workspace','task-001','inplace')
             self.run_cmd(d,'transition','task-001','READY')
             self.assertNotEqual(self.run_cmd(d,'transition','task-001','IMPLEMENTING',ok=False).returncode,0)
             self.run_cmd(d,'transition','task-001','IMPLEMENTING','--approved')
@@ -40,14 +40,14 @@ class V11Tests(WorkflowTests):
             self.assertTrue(path.exists())
             state=json.loads((pathlib.Path(d)/'.workflow/state.json').read_text())
             self.assertEqual(state['tasks']['task-001']['file'],'.agent-tasks/task-001-comparison-tab-readiness.md')
-            self.run_cmd(d,'mode','task-001','light')
+            self.run_cmd(d,'mode','task-001','light'); self.run_cmd(d,'workspace','task-001','inplace')
             self.run_cmd(d,'transition','task-001','READY')
             self.run_cmd(d,'transition','task-001','IMPLEMENTING','--approved')
             self.run_cmd(d,'transition','task-001','CAPTAIN_REVIEW')
     def test_full_cannot_skip_tester(self):
         with tempfile.TemporaryDirectory() as d:
             self.fixture(d); self.run_cmd(d,'new','Feature')
-            self.run_cmd(d,'mode','task-001','full'); self.run_cmd(d,'transition','task-001','READY')
+            self.run_cmd(d,'mode','task-001','full'); self.run_cmd(d,'workspace','task-001','inplace'); self.run_cmd(d,'transition','task-001','READY')
             self.run_cmd(d,'transition','task-001','IMPLEMENTING','--approved')
             self.assertNotEqual(self.run_cmd(d,'transition','task-001','CAPTAIN_REVIEW',ok=False).returncode,0)
     def test_legacy_path(self):
@@ -89,6 +89,38 @@ class V11Tests(WorkflowTests):
             self.run_cmd(d,'init')
             self.assertFalse((root/'tasks').exists())
             self.assertTrue((root/'.agent-tasks/task-005.md').exists())
+    def test_unknown_task_is_clean_error(self):
+        with tempfile.TemporaryDirectory() as d:
+            self.fixture(d)
+            for cmd in (['transition','task-009','READY'],['mode','task-009','light'],['path','task-009'],['scratch','task-009'],
+                        ['recovery-attempt','task-009','developer'],['recovered','task-009','tester'],['session','task-009','developer','t1'],
+                        ['event','task-009','READY','dev','e1'],['commit','task-009','--message','m','--body','b','f']):
+                p=self.run_cmd(d,*cmd,ok=False)
+                self.assertNotEqual(p.returncode,0,cmd)
+                self.assertIn('Unknown task: task-009',p.stderr,cmd)
+                self.assertNotIn('Traceback',p.stderr,cmd)
+    def test_blocked_back_to_planning_and_cancel(self):
+        import json
+        with tempfile.TemporaryDirectory() as d:
+            self.fixture(d); root=pathlib.Path(d)
+            active=lambda: json.loads((root/'.workflow/state.json').read_text())['active_task']
+            self.run_cmd(d,'new','One'); self.run_cmd(d,'new','Two')
+            self.run_cmd(d,'mode','task-001','light'); self.run_cmd(d,'workspace','task-001','inplace'); self.run_cmd(d,'transition','task-001','READY')
+            self.run_cmd(d,'transition','task-001','IMPLEMENTING','--approved')
+            # an in-progress task cannot be cancelled directly
+            self.assertNotEqual(self.run_cmd(d,'transition','task-001','CANCELLED','--note','x',ok=False).returncode,0)
+            self.run_cmd(d,'transition','task-001','BLOCKED'); self.assertEqual(active(),'task-001')  # blocked keeps the slot
+            self.run_cmd(d,'transition','task-001','READY'); self.assertIsNone(active())  # back to planning frees it
+            self.assertNotEqual(self.run_cmd(d,'transition','task-001','IMPLEMENTING',ok=False).returncode,0)  # needs fresh approval
+            self.run_cmd(d,'transition','task-001','IMPLEMENTING','--approved'); self.run_cmd(d,'transition','task-001','BLOCKED')
+            self.assertNotEqual(self.run_cmd(d,'transition','task-001','CANCELLED',ok=False).returncode,0)  # reason required
+            self.run_cmd(d,'transition','task-001','CANCELLED','--note','no longer wanted'); self.assertIsNone(active())
+            self.assertNotEqual(self.run_cmd(d,'transition','task-001','DRAFT',ok=False).returncode,0)  # final
+            # another task can now take the slot; drafts can be cancelled; numbering skips cancelled tasks
+            self.run_cmd(d,'mode','task-002','light'); self.run_cmd(d,'workspace','task-002','inplace'); self.run_cmd(d,'transition','task-002','READY')
+            self.run_cmd(d,'transition','task-002','IMPLEMENTING','--approved'); self.assertEqual(active(),'task-002')
+            self.assertIn('task-003',self.run_cmd(d,'new','Three').stdout)
+            self.run_cmd(d,'transition','task-003','CANCELLED','--note','dup'); self.assertEqual(active(),'task-002')
     def test_scratch(self):
         with tempfile.TemporaryDirectory() as d:
             self.fixture(d); self.run_cmd(d,'new','Report')
@@ -197,5 +229,174 @@ class PRTests(unittest.TestCase):
         view = json.loads((self.gh_dir / 'view.json').read_text()); view['state'] = 'MERGED'
         (self.gh_dir / 'view.json').write_text(json.dumps(view))
         self.run_cmd('review-start', '7', ok=False)
+
+FAKE_HC = """#!/usr/bin/env python3
+import json, os, sys
+open(os.environ['FAKE_HC_LOG'], 'w').write(json.dumps(sys.argv[1:]))
+print(json.dumps({'address': 't42', 'state': 'live'}))
+"""
+
+class ParallelAndAgentTests(unittest.TestCase):
+    """Worktree tasks, model/effort settings, the launcher and the Ctrl+Z guard, in a real git repository."""
+    def setUp(self):
+        import os
+        self.tmp = tempfile.TemporaryDirectory(); t = pathlib.Path(self.tmp.name); self.repo = t / 'repo'
+        hc = t / 'hc'; hc.write_text(FAKE_HC); hc.chmod(0o755); self.hc_log = t / 'hc.json'
+        self.env = dict(os.environ, WORKFLOW_HC=str(hc), FAKE_HC_LOG=str(self.hc_log), WORKFLOW_WORKTREE_ROOT=str(t / 'wt'),
+                        GIT_AUTHOR_NAME='T', GIT_AUTHOR_EMAIL='t@example.com', GIT_COMMITTER_NAME='T', GIT_COMMITTER_EMAIL='t@example.com')
+        self.git(t, 'init', '-q', '-b', 'main', str(self.repo))
+        self.git(self.repo, 'config', 'user.name', 'T'); self.git(self.repo, 'config', 'user.email', 't@example.com')
+        (self.repo / 'app.py').write_text('x = 1\n'); (self.repo / '.gitignore').write_text('/.workflow/\n')
+        self.git(self.repo, 'add', '.'); self.git(self.repo, 'commit', '-qm', 'base')
+        (self.repo / '.workflow').mkdir(); (self.repo / '.workflow' / 'task-template.md').write_text('{{TASK_ID}} {{TITLE}}')
+        self.run_cmd('init')
+    def tearDown(self): self.tmp.cleanup()
+    def git(self, cwd, *a):
+        return subprocess.run(['git', *a], cwd=cwd, check=True, capture_output=True, text=True, env=self.env).stdout.strip()
+    def run_cmd(self, *args, ok=True):
+        p = subprocess.run([sys.executable, str(SCRIPT), *args], cwd=self.repo, capture_output=True, text=True, env=self.env)
+        if ok: self.assertEqual(p.returncode, 0, p.stderr)
+        else: self.assertNotEqual(p.returncode, 0, p.stdout)
+        return p
+    def state(self):
+        import json
+        return json.loads((self.repo / '.workflow/state.json').read_text())
+    def start(self, task, title, workspace='worktree'):
+        self.run_cmd('new', title); self.run_cmd('mode', task, 'light'); self.run_cmd('workspace', task, workspace)
+        self.run_cmd('transition', task, 'READY'); return self.run_cmd('transition', task, 'IMPLEMENTING', '--approved')
+
+    def test_workspace_must_be_chosen(self):
+        self.run_cmd('new', 'A'); self.run_cmd('mode', 'task-001', 'light'); self.run_cmd('transition', 'task-001', 'READY')
+        self.assertIn('workspace', self.run_cmd('transition', 'task-001', 'IMPLEMENTING', '--approved', ok=False).stderr)
+
+    def test_parallel_worktree_tasks(self):
+        self.start('task-001', 'First thing'); self.start('task-002', 'Second thing')
+        s = self.state(); one, two = s['tasks']['task-001'], s['tasks']['task-002']
+        self.assertIsNone(s['active_task'])  # worktree tasks do not take the in-place slot
+        self.assertEqual(one['branch'], 'task/001-first-thing')
+        wt1, wt2 = pathlib.Path(one['worktree']), pathlib.Path(two['worktree'])
+        self.assertNotEqual(wt1, wt2); self.assertFalse(str(wt1).startswith(str(self.repo)))
+        self.assertEqual(self.git(wt2, 'branch', '--show-current'), 'task/002-second-thing')
+        # the task document moved onto the task branch and `path` follows it
+        doc = pathlib.Path(self.run_cmd('path', 'task-001').stdout.strip())
+        self.assertEqual(doc, wt1 / '.agent-tasks/task-001-first-thing.md'); self.assertTrue(doc.exists())
+        self.assertFalse((self.repo / '.agent-tasks/task-001-first-thing.md').exists())
+        # an in-place task can run next to them, but only one
+        self.start('task-003', 'In place', 'inplace'); self.assertEqual(self.state()['active_task'], 'task-003')
+        self.run_cmd('new', 'Also in place'); self.run_cmd('mode', 'task-004', 'light'); self.run_cmd('workspace', 'task-004', 'inplace')
+        self.run_cmd('transition', 'task-004', 'READY')
+        self.assertIn('in-place', self.run_cmd('transition', 'task-004', 'IMPLEMENTING', '--approved', ok=False).stderr)
+        # commit lands on the task branch only; the user's checkout and branch are untouched
+        (wt1 / 'feature.py').write_text('y = 2\n')
+        self.run_cmd('transition', 'task-001', 'CAPTAIN_REVIEW'); self.run_cmd('transition', 'task-001', 'COMMITTING', '--captain-approved')
+        out = self.run_cmd('commit', 'task-001', '--message', 'Add feature', '--body', 'why', 'feature.py', '.agent-tasks/task-001-first-thing.md').stdout
+        self.assertIn('task/001-first-thing', out)
+        self.assertEqual(self.git(wt1, 'log', '-1', '--format=%s'), 'Add feature')
+        self.assertEqual(self.git(self.repo, 'log', '-1', '--format=%s'), 'base'); self.assertFalse((self.repo / 'feature.py').exists())
+        self.assertEqual(self.git(self.repo, 'branch', '--show-current'), 'main')
+        self.run_cmd('transition', 'task-001', 'COMPLETED')
+        self.run_cmd('task-cleanup', 'task-002', ok=False)  # still running
+        self.run_cmd('task-cleanup', 'task-001'); self.assertFalse(wt1.exists())
+        self.assertIn('task/001-first-thing', self.git(self.repo, 'branch', '--list', 'task/*'))  # branch kept for the user to merge
+
+    def test_parallel_limit_and_cancel_keeps_work(self):
+        self.assertIn('3', self.run_cmd('parallel').stdout); self.run_cmd('parallel', '1'); self.run_cmd('parallel', '0', ok=False)
+        self.start('task-001', 'One')
+        self.run_cmd('new', 'Two'); self.run_cmd('mode', 'task-002', 'light'); self.run_cmd('workspace', 'task-002', 'worktree', '--branch', 'feature/two')
+        self.run_cmd('transition', 'task-002', 'READY')
+        self.assertIn('Parallel limit', self.run_cmd('transition', 'task-002', 'IMPLEMENTING', '--approved', ok=False).stderr)
+        self.assertTrue((self.repo / '.agent-tasks/task-002-two.md').exists())  # refused start leaves the spec where it was
+        wt = pathlib.Path(self.state()['tasks']['task-001']['worktree']); (wt / 'wip.py').write_text('z = 3\n')
+        self.run_cmd('transition', 'task-001', 'BLOCKED'); self.run_cmd('transition', 'task-001', 'CANCELLED', '--note', 'dropped')
+        self.run_cmd('transition', 'task-002', 'IMPLEMENTING', '--approved')  # cancelling freed a parallel slot
+        self.assertEqual(self.state()['tasks']['task-002']['branch'], 'feature/two')
+        self.assertIn('uncommitted', self.run_cmd('task-cleanup', 'task-001', ok=False).stderr); self.assertTrue((wt / 'wip.py').exists())
+        self.run_cmd('task-cleanup', 'task-001', '--force'); self.assertFalse(wt.exists())
+        self.assertTrue((self.repo / '.agent-tasks/task-001-one.md').exists())  # spec of the unfinished task is kept
+
+    def test_committed_and_edited_spec_moves_to_worktree(self):
+        self.run_cmd('new', 'Spec'); doc = self.repo / '.agent-tasks/task-001-spec.md'
+        self.git(self.repo, 'add', str(doc)); self.git(self.repo, 'commit', '-qm', 'draft'); doc.write_text('revised spec')
+        self.run_cmd('mode', 'task-001', 'light'); self.run_cmd('workspace', 'task-001', 'worktree'); self.run_cmd('transition', 'task-001', 'READY')
+        self.run_cmd('transition', 'task-001', 'IMPLEMENTING', '--approved')
+        self.assertEqual(pathlib.Path(self.run_cmd('path', 'task-001').stdout.strip()).read_text(), 'revised spec')
+        self.assertEqual(self.git(self.repo, 'status', '--porcelain'), '')  # user's checkout left clean
+
+    def test_gitignored_task_docs_stay_in_main_repo(self):
+        (self.repo / '.gitignore').write_text('/.workflow/\n/.agent-tasks/\n'); self.git(self.repo, 'commit', '-qam', 'ignore')
+        self.start('task-001', 'Local doc'); doc = self.repo / '.agent-tasks/task-001-local-doc.md'
+        wt = pathlib.Path(self.state()['tasks']['task-001']['worktree'])
+        self.assertTrue(doc.exists()); self.assertFalse((wt / '.agent-tasks').exists())
+        self.assertEqual(pathlib.Path(self.run_cmd('path', 'task-001').stdout.strip()), doc)
+        (wt / 'feature.py').write_text('y = 2\n')
+        self.run_cmd('transition', 'task-001', 'CAPTAIN_REVIEW'); self.run_cmd('transition', 'task-001', 'COMMITTING', '--captain-approved')
+        only_doc = self.run_cmd('commit', 'task-001', '--message', 'm', '--body', 'b', '.agent-tasks/task-001-local-doc.md', ok=False)
+        self.assertIn('gitignored', only_doc.stderr)
+        out = self.run_cmd('commit', 'task-001', '--message', 'Add feature', '--body', 'why', 'feature.py', '.agent-tasks/task-001-local-doc.md').stdout
+        self.assertIn('Not committed (gitignored): .agent-tasks/task-001-local-doc.md', out)
+        self.assertEqual(self.git(wt, 'show', '--name-only', '--format=', 'HEAD'), 'feature.py')
+
+    def test_installer_gitignores_workflow_and_tasks_by_default(self):
+        install = SCRIPT.parent / 'install.sh'; ignore = self.repo / '.gitignore'; ignore.write_text('node_modules/\n')
+        run = lambda *a: subprocess.run(['bash', str(install), str(self.repo), *a], capture_output=True, text=True, env=self.env, check=True)
+        run('--upgrade')
+        lines = ignore.read_text().splitlines()
+        self.assertIn('/.workflow/', lines); self.assertIn('/.agent-tasks/', lines); self.assertIn('node_modules/', lines)
+        self.assertTrue((self.repo / '.claude/commands/workflow-models.md').exists())
+        self.run_cmd('new', 'Hidden'); self.assertEqual(self.git(self.repo, 'status', '--porcelain', '--', '.agent-tasks', '.workflow'), '')
+        # opting out: a removed line is not added again
+        ignore.write_text(ignore.read_text().replace('/.agent-tasks/\n', '')); run('--upgrade')
+        self.assertNotIn('/.agent-tasks/', ignore.read_text().splitlines())
+
+    def test_commit_is_attributed_to_user_only(self):
+        self.start('task-001', 'Attribution', 'inplace'); (self.repo / 'f.py').write_text('1\n')
+        self.run_cmd('transition', 'task-001', 'CAPTAIN_REVIEW'); self.run_cmd('transition', 'task-001', 'COMMITTING', '--captain-approved')
+        for body in ('Co-Authored-By: Claude <noreply@anthropic.com>', 'Generated with Claude Code', 'written by an AI assistant'):
+            self.assertIn('attributed to the user only', self.run_cmd('commit', 'task-001', '--message', 'Add f', '--body', body, 'f.py', ok=False).stderr)
+        self.assertEqual(self.git(self.repo, 'diff', '--cached', '--name-only'), '')  # nothing was staged by the refused attempts
+        self.env.update(GIT_AUTHOR_NAME='Claude', GIT_AUTHOR_EMAIL='noreply@anthropic.com', GIT_COMMITTER_NAME='Claude', GIT_COMMITTER_EMAIL='noreply@anthropic.com')
+        self.run_cmd('commit', 'task-001', '--message', 'Add f', '--body', 'Explain the main change.', 'f.py')
+        self.assertEqual(self.git(self.repo, 'log', '-1', '--format=%an <%ae> / %cn <%ce>'), 'T <t@example.com> / T <t@example.com>')
+        self.git(self.repo, 'config', 'user.name', 'Claude'); (self.repo / 'g.py').write_text('1\n')
+        self.run_cmd('commit', 'task-001', '--message', 'Add g', '--body', 'b', 'g.py', ok=False)
+
+    def test_agent_defaults_and_overrides(self):
+        import json
+        a = json.loads(self.run_cmd('agents').stdout)
+        self.assertEqual(a['captain'], {'model': 'sonnet', 'effort': 'medium'}); self.assertEqual(a['developer'], {'model': 'opus', 'effort': 'medium'})
+        self.assertEqual(a['tester'], {'model': 'opus', 'effort': 'high'})
+        self.run_cmd('agent-set', 'developer', '--model', 'sonnet'); self.run_cmd('agent-set', 'tester', '--effort', 'turbo', ok=False)
+        self.run_cmd('new', 'A'); self.run_cmd('agent-set', 'developer', '--effort', 'xhigh', '--task', 'task-001')
+        self.run_cmd('agent-set', 'captain', '--effort', 'high', '--task', 'task-001', ok=False)
+        self.assertEqual(json.loads(self.run_cmd('agents', '--task', 'task-001').stdout)['developer'], {'model': 'sonnet', 'effort': 'xhigh'})
+        self.assertEqual(json.loads(self.run_cmd('agents').stdout)['developer'], {'model': 'sonnet', 'effort': 'medium'})
+        self.run_cmd('agent-set', 'developer', '--reset')
+        self.assertEqual(json.loads(self.run_cmd('agents').stdout)['developer'], {'model': 'opus', 'effort': 'medium'})
+        self.run_cmd('agent-set', 'captain', '--model', 'default', '--effort', 'default')
+        self.assertNotIn('--model', self.run_cmd('launch', 'captain', '--print').stdout)
+
+    def test_launch(self):
+        import json
+        cmd = self.run_cmd('launch', 'captain', '--print').stdout
+        self.assertIn('--name captain', cmd); self.assertIn('guard claude --settings', cmd); self.assertIn('--model sonnet --effort medium', cmd); self.assertIn('You are Captain', cmd)
+        self.assertFalse(self.hc_log.exists())  # --print runs nothing
+        self.start('task-001', 'Thing'); wt = self.state()['tasks']['task-001']['worktree']
+        self.run_cmd('launch', 'developer', '--task', 'task-001', ok=False)  # assignment required
+        self.run_cmd('launch', 'tester', '--task', 'task-001', '--prompt', 'Validate it')
+        argv = json.loads(self.hc_log.read_text())
+        self.assertEqual(argv[:6], ['run', '--bg', '--name', 'test-001', '--cwd', wt])
+        tail = argv[argv.index('claude'):]
+        self.assertEqual(json.loads(tail[2])['attribution'], {'commit': '', 'pr': ''}); del tail[1:3]  # Claude Code's own trailers are off
+        self.assertEqual(tail, ['claude', '--model', 'opus', '--effort', 'high', 'Validate it', '--add-dir', str(self.repo.resolve())])
+        self.assertEqual(argv[argv.index('claude') - 1], 'guard')
+        self.assertEqual(self.state()['tasks']['task-001']['sessions']['tester'], 't42')
+        self.run_cmd('launch', 'developer', '--task', 'task-001', '--no-guard', '--prompt', 'Build it')
+        self.assertNotIn('guard', json.loads(self.hc_log.read_text()))
+
+    def test_guard_resumes_after_suspend(self):
+        child = "import os, signal; os.kill(os.getpid(), signal.SIGTSTP); print('resumed'); raise SystemExit(7)"
+        p = subprocess.run([sys.executable, str(SCRIPT), 'guard', sys.executable, '-c', child], cwd=self.repo, capture_output=True, text=True,
+                           timeout=20, start_new_session=True)
+        self.assertEqual(p.stdout.strip(), 'resumed'); self.assertEqual(p.returncode, 7)  # one Ctrl+Z no longer strands the agent
 
 if __name__=='__main__': unittest.main()

@@ -5,4 +5,5 @@ Interpret arguments: `$ARGUMENTS`
 - `task-NNN`: resume via `python3 .workflow/workflow.py path task-NNN` and registry; do not assume an unslugged filename.
 - `status`: inspect `.workflow/state.json`, Git, and Herdr sessions.
 - `list`: list tasks from registry.
-Always propose Light or Full mode, with rough effort, and obtain explicit user approval of specification AND mode before starting. Both modes always delegate implementation to Developer. Never infer approval from silence.
+- `cancel task-NNN`: only on the user's explicit request, follow the cancellation rules in `.workflow/captain.md` (Failure recovery).
+Always propose Light or Full mode with rough effort and a workspace (in place, or its own worktree so it can run in parallel with other tasks). Agent models are not part of the proposal; the user checks or changes them with `/workflow-models`. Obtain explicit user approval of specification, mode AND workspace before starting. Both modes always delegate implementation to Developer. Never infer approval from silence.

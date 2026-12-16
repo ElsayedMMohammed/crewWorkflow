@@ -1,16 +1,35 @@
 #!/usr/bin/env python3
-"""Small, dependency-free task registry, PR review registry and safe Git commit helper."""
-import argparse, datetime, hashlib, json, os, pathlib, re, subprocess, sys
+"""Small, dependency-free task registry, PR review registry, agent launcher and safe Git commit helper."""
+import argparse, datetime, hashlib, json, os, pathlib, re, signal, subprocess, sys
 ROOT = pathlib.Path.cwd()
 STATE = ROOT / '.workflow' / 'state.json'
+CONFIG = ROOT / '.workflow' / 'config.json'
 TASKS_DIRNAME = '.agent-tasks'
 TASKS = ROOT / TASKS_DIRNAME
 OLD_TASKS = ROOT / 'tasks'  # pre-V1.3 location; migrated by `init`
-STATUSES = {'DRAFT','READY','IMPLEMENTING','VALIDATING','CAPTAIN_REVIEW','COMMITTING','COMPLETED','BLOCKED'}
-ALLOWED = {'DRAFT':{'READY'}, 'READY':{'IMPLEMENTING','DRAFT'}, 'IMPLEMENTING':{'VALIDATING','CAPTAIN_REVIEW','BLOCKED'}, 'VALIDATING':{'IMPLEMENTING','CAPTAIN_REVIEW','BLOCKED'}, 'CAPTAIN_REVIEW':{'IMPLEMENTING','COMMITTING','BLOCKED'}, 'COMMITTING':{'COMPLETED','BLOCKED'}, 'BLOCKED':{'IMPLEMENTING','VALIDATING','CAPTAIN_REVIEW'}, 'COMPLETED':set()}
+STATUSES = {'DRAFT','READY','IMPLEMENTING','VALIDATING','CAPTAIN_REVIEW','COMMITTING','COMPLETED','BLOCKED','CANCELLED'}
+ALLOWED = {'DRAFT':{'READY','CANCELLED'}, 'READY':{'IMPLEMENTING','DRAFT','CANCELLED'}, 'IMPLEMENTING':{'VALIDATING','CAPTAIN_REVIEW','BLOCKED'}, 'VALIDATING':{'IMPLEMENTING','CAPTAIN_REVIEW','BLOCKED'}, 'CAPTAIN_REVIEW':{'IMPLEMENTING','COMMITTING','BLOCKED'}, 'COMMITTING':{'COMPLETED','BLOCKED'}, 'BLOCKED':{'IMPLEMENTING','VALIDATING','CAPTAIN_REVIEW','DRAFT','READY','CANCELLED'}, 'COMPLETED':set(), 'CANCELLED':set()}
+WORKING = {'IMPLEMENTING','VALIDATING','CAPTAIN_REVIEW','COMMITTING'}  # statuses that hold the single active-task slot
 REVIEW_STATUSES = {'REVIEWING','AWAITING_ANSWERS','DONE','CLOSED'}
 VERDICTS = ('APPROVE','REQUEST_CHANGES','REJECT')
 MAX_QUESTION_ROUNDS = 2
+ROLES = ('captain','developer','tester','reviewer')
+EFFORTS = ('low','medium','high','xhigh','max')
+# None means: pass no flag and let Claude Code use its own default.
+AGENT_DEFAULTS = {'captain':{'model':'sonnet','effort':'medium'}, 'developer':{'model':'opus','effort':'medium'},
+                  'tester':{'model':'opus','effort':'high'}, 'reviewer':{'model':None,'effort':None}}
+DEFAULT_MAX_PARALLEL = 3
+# Git history belongs to the user alone: no assistant name, co-author trailer or "generated with" line.
+AI_ATTRIBUTION = re.compile(r'claude|anthropic|co-authored-by|generated (with|by)|\bAI[- ](assistant|generated)|🤖', re.I)
+NO_ATTRIBUTION_SETTINGS = json.dumps({'attribution':{'commit':'','pr':''}})  # stops Claude Code adding its own trailers
+CAPTAIN_PROMPT = 'Read .workflow/captain.md and hc --skill. You are Captain for this project.'
+def load_config():
+    c = json.loads(CONFIG.read_text()) if CONFIG.exists() else {}
+    c.setdefault('agents', {}); c.setdefault('max_parallel', DEFAULT_MAX_PARALLEL); c.setdefault('ctrl_z_guard', True)
+    return c
+def save_config(c):
+    CONFIG.parent.mkdir(parents=True,exist_ok=True)
+    tmp=CONFIG.with_suffix('.tmp'); tmp.write_text(json.dumps(c,indent=2)+'\n'); tmp.replace(CONFIG)
 def load():
     s = json.loads(STATE.read_text()) if STATE.exists() else {'tasks':{},'active_task':None}
     s.setdefault('reviews', {})
@@ -18,11 +37,28 @@ def load():
 def save(s):
     STATE.parent.mkdir(parents=True,exist_ok=True)
     tmp=STATE.with_suffix('.tmp'); tmp.write_text(json.dumps(s,indent=2)+'\n'); tmp.replace(STATE)
+def task_entry(s, t):
+    d = s['tasks'].get(t)
+    if not d: sys.exit(f'Unknown task: {t}')
+    return d
 def slugify(title):
     slug = re.sub(r'[^a-z0-9]+', '-', title.lower()).strip('-')
     return (slug[:60].rstrip('-') or 'untitled')
+def worktree_dir(name):
+    base = os.environ.get('WORKFLOW_WORKTREE_ROOT') or str(pathlib.Path.home()/'.cache'/'myagenticworkflow'/'worktrees')
+    tag = hashlib.sha1(str(ROOT.resolve()).encode()).hexdigest()[:8]
+    return pathlib.Path(base)/f'{ROOT.resolve().name}-{tag}'/name
+def workspace_of(d): return d.get('workspace') or 'inplace'  # tasks from before V1.4 ran in the user's checkout
+def task_worktree(d):
+    """The task's live worktree, or None (in-place task, not started yet, or already cleaned up)."""
+    wt = d.get('worktree')
+    return pathlib.Path(wt) if wt and (pathlib.Path(wt)/'.git').exists() else None
 def taskfile(t, state=None):
     state = state or load()
+    main = main_taskfile(t, state); wt = task_worktree(state['tasks'].get(t, {}))
+    copy = wt / TASKS_DIRNAME / main.name if wt and main.parent.name == TASKS_DIRNAME else None
+    return copy if copy and copy.exists() else main  # a tracked spec travels with the task branch; a gitignored one stays put
+def main_taskfile(t, state):
     entry = state['tasks'].get(t, {})
     recorded = entry.get('file')
     if recorded:
@@ -64,73 +100,132 @@ def init(args):
     print('Initialized workflow registry')
 def new(args):
     s=load(); n=max([int(k.split('-')[1]) for k in s['tasks'] if re.fullmatch(r'task-\d+',k)] or [0])+1
-    t=f'task-{n:03d}'; filename=f'{t}-{slugify(args.title)}.md'; s['tasks'][t]={'file':f'{TASKS_DIRNAME}/{filename}','mode':None,'title':args.title,'status':'DRAFT','dependencies':[],'related':[],'attempts':{'developer':0,'tester':0},'validation_round':0,'sessions':{},'events':[]}
+    t=f'task-{n:03d}'; filename=f'{t}-{slugify(args.title)}.md'; s['tasks'][t]={'file':f'{TASKS_DIRNAME}/{filename}','mode':None,'workspace':None,'title':args.title,'status':'DRAFT','dependencies':[],'related':[],'attempts':{'developer':0,'tester':0},'validation_round':0,'sessions':{},'events':[]}
     TASKS.mkdir(exist_ok=True); template=(ROOT/'.workflow'/'task-template.md').read_text()
-    taskfile(t,s).write_text(template.replace('{{TASK_ID}}',t).replace('{{TITLE}}',args.title).replace('{{DATE}}',datetime.date.today().isoformat()))
+    main_taskfile(t,s).write_text(template.replace('{{TASK_ID}}',t).replace('{{TITLE}}',args.title).replace('{{DATE}}',datetime.date.today().isoformat()))
     save(s); print(t)
 def status(args):
     s=load()
     if args.task:
         print(json.dumps(s['tasks'].get(args.task,{}),indent=2)); return
-    print(json.dumps({'active_task':s['active_task'],'tasks':{k:v['status'] for k,v in s['tasks'].items()},'reviews':{k:{'status':v['status'],'verdict':v.get('verdict')} for k,v in s['reviews'].items()}},indent=2))
+    print(json.dumps({'active_task':s['active_task'],'tasks':{k:v['status'] for k,v in s['tasks'].items()},'worktree_tasks':{k:{'status':v['status'],'branch':v.get('branch'),'worktree':v.get('worktree')} for k,v in s['tasks'].items() if v.get('workspace')=='worktree' and v['status'] in WORKING|{'BLOCKED'}},'reviews':{k:{'status':v['status'],'verdict':v.get('verdict')} for k,v in s['reviews'].items()}},indent=2))
 def transition(args):
-    s=load(); t=args.task; d=s['tasks'].get(t)
-    if not d: sys.exit('Unknown task')
+    s=load(); t=args.task; d=task_entry(s,t)
     old=d['status']; new=args.to
     if new not in ALLOWED[old]: sys.exit(f'Invalid transition: {old} -> {new}')
-    if new in {'IMPLEMENTING','VALIDATING','CAPTAIN_REVIEW','COMMITTING'} and s['active_task'] not in (None,t): sys.exit('Another task is active')
-    if new=='IMPLEMENTING' and old=='READY' and not args.approved: sys.exit('Requires --approved: user approved specification')
-    if new=='IMPLEMENTING' and old=='READY' and d.get('mode') not in ('light','full'): sys.exit('Select approved mode first: workflow.py mode TASK light|full')
+    starting = new=='IMPLEMENTING' and old=='READY'; inplace = workspace_of(d)=='inplace'
+    if starting and not args.approved: sys.exit('Requires --approved: user approved specification')
+    if starting and d.get('mode') not in ('light','full'): sys.exit('Select approved mode first: workflow.py mode TASK light|full')
+    if starting and d.get('workspace') not in ('inplace','worktree'): sys.exit('Select approved workspace first: workflow.py workspace TASK inplace|worktree')
+    if new in WORKING and inplace and s['active_task'] not in (None,t): sys.exit(f"Another in-place task is active ({s['active_task']}); only worktree tasks can run in parallel")
     if new=='COMMITTING' and not args.captain_approved: sys.exit('Requires --captain-approved: Captain reviewed implementation')
     if new=='CAPTAIN_REVIEW' and old=='IMPLEMENTING' and d.get('mode')!='light': sys.exit('Only light mode can skip independent validation')
-    if new in {'IMPLEMENTING','VALIDATING','CAPTAIN_REVIEW','COMMITTING'}: s['active_task']=t
-    if new=='COMPLETED': s['active_task']=None
+    if new=='CANCELLED' and not args.note: sys.exit('Requires --note: reason for cancelling')
+    if starting and not inplace:
+        limit = load_config()['max_parallel']; running = [k for k,v in s['tasks'].items() if k!=t and v.get('workspace')=='worktree' and v['status'] in WORKING|{'BLOCKED'}]
+        if len(running) >= limit: sys.exit(f"Parallel limit reached ({limit}): {', '.join(running)} (change with workflow.py parallel N)")
+        ensure_task_worktree(s, t, d)
+    if new in WORKING and inplace: s['active_task']=t
+    elif new!='BLOCKED' and s['active_task']==t: s['active_task']=None  # completed, cancelled or back to planning
     d['status']=new; d['events'].append({'at':datetime.datetime.now(datetime.timezone.utc).isoformat(),'from':old,'to':new,'note':args.note or ''})
     save(s); print(f'{t}: {old} -> {new}')
+    if starting and not inplace: print(json.dumps({k:d[k] for k in ('branch','base','worktree')},indent=2))
 def mode(args):
-    s=load(); d=s['tasks'].get(args.task)
-    if not d: sys.exit('Unknown task')
+    s=load(); d=task_entry(s,args.task)
     if d['status'] not in ('DRAFT','READY'): sys.exit('Cannot change mode after implementation begins')
     d['mode']=args.mode
     save(s); print(f'{args.task}: mode={args.mode} (user must approve in task spec)')
+def workspace(args):
+    s=load(); d=task_entry(s,args.task)
+    if d['status'] not in ('DRAFT','READY'): sys.exit('Cannot change workspace after implementation begins')
+    if args.workspace=='inplace' and (args.base or args.branch): sys.exit('--base and --branch only apply to worktree tasks')
+    if args.workspace=='inplace' and task_worktree(d): sys.exit(f'{args.task} already has a worktree; run task-cleanup first')
+    d['workspace']=args.workspace
+    if args.workspace=='worktree':
+        d['branch']=args.branch or d.get('branch') or f"task/{args.task.split('-')[1]}-{slugify(d.get('title',''))[:40].rstrip('-')}"
+        d['base']=args.base or d.get('base') or 'HEAD'
+        run(['git','check-ref-format','--branch',d['branch']])
+    save(s); print(f'{args.task}: workspace={args.workspace}'+(f" branch={d['branch']} base={d['base']}" if args.workspace=='worktree' else '')+' (user must approve in task spec)')
+def ensure_task_worktree(s, t, d):
+    """Create (or reuse) the task's branch and worktree outside the repository and move the task document onto it."""
+    wt = worktree_dir(t); branch = d['branch']; git('worktree','prune')
+    if not (wt/'.git').exists():
+        wt.parent.mkdir(parents=True,exist_ok=True)
+        exists = subprocess.run(['git','rev-parse','--verify','--quiet',f'refs/heads/{branch}'],capture_output=True).returncode==0
+        if exists: git('worktree','add',str(wt),branch)  # restarted task: keep its earlier commits
+        else: git('worktree','add','-b',branch,str(wt),d.get('base') or 'HEAD')
+    main = main_taskfile(t, s); d['worktree'] = str(wt); rel = f'{TASKS_DIRNAME}/{main.name}'
+    # By default `.agent-tasks/` is gitignored and the document simply stays in the main repository.
+    if main.exists() and main.parent.name == TASKS_DIRNAME and not ignored(rel):
+        copy = wt/TASKS_DIRNAME/main.name
+        if not copy.exists() or copy.read_bytes() != main.read_bytes():
+            copy.parent.mkdir(exist_ok=True); copy.write_bytes(main.read_bytes())
+        tracked = subprocess.run(['git','ls-files','--error-unmatch','--',rel],capture_output=True).returncode==0
+        if tracked: git('checkout','--',rel)  # any uncommitted edits now live in the worktree copy
+        else: main.unlink()
+def ignored(path, cwd=None): return subprocess.run(['git','check-ignore','-q','--',str(path)],capture_output=True,cwd=cwd).returncode==0
+def task_cleanup(args):
+    s=load(); d=task_entry(s,args.task); wt=task_worktree(d)
+    if d['status'] not in ('COMPLETED','CANCELLED','DRAFT','READY'): sys.exit(f"{args.task} is {d['status']}; finish, block-and-cancel or send it back to planning first")
+    if not wt: sys.exit(f'{args.task} has no worktree')
+    if not args.force and git('status','--porcelain',cwd=wt): sys.exit(f'Worktree has uncommitted changes: {wt} (commit or save them, or pass --force to discard)')
+    main = main_taskfile(args.task,s); doc = wt/TASKS_DIRNAME/main.name
+    if d['status']!='COMPLETED' and doc.exists() and not main.exists(): main.parent.mkdir(exist_ok=True); main.write_bytes(doc.read_bytes())  # keep the spec of an unfinished task
+    git('worktree','remove','--force',str(wt)); git('worktree','prune'); d['worktree']=None
+    save(s); print(f"{args.task}: worktree removed; branch {d.get('branch')} kept")
+def parallel(args):
+    c=load_config()
+    if args.n is not None:
+        if args.n < 1: sys.exit('Limit must be at least 1')
+        c['max_parallel']=args.n; save_config(c)
+    print(f"max parallel worktree tasks: {c['max_parallel']}")
 def path(args):
-    s=load()
-    if args.task not in s['tasks']: sys.exit('Unknown task')
+    s=load(); task_entry(s,args.task)
     print(taskfile(args.task,s))
 def scratch(args):
-    s=load()
-    if args.task not in s['tasks']: sys.exit('Unknown task')
+    s=load(); task_entry(s,args.task)
     d=ROOT/'.workflow'/'runs'/args.task
     d.mkdir(parents=True,exist_ok=True)
     print(d.resolve())
 def attempt(args):
-    s=load(); d=s['tasks'][args.task]; n=d['attempts'][args.role]+1
+    s=load(); d=task_entry(s,args.task); n=d['attempts'][args.role]+1
     if n>3: sys.exit('Recovery exhausted: BLOCK and escalate to user; do not retry')
     d['attempts'][args.role]=n; save(s)
     print(f'{args.role} recovery attempt {n}/3')
 def recovered(args):
-    s=load(); s['tasks'][args.task]['attempts'][args.role]=0; save(s); print('Recovery counter reset after verified useful progress')
+    s=load(); task_entry(s,args.task)['attempts'][args.role]=0; save(s); print('Recovery counter reset after verified useful progress')
 def session(args):
-    s=load(); s['tasks'][args.task]['sessions'][args.role]=args.terminal; save(s); print('Session recorded')
+    s=load(); task_entry(s,args.task)['sessions'][args.role]=args.terminal; save(s); print('Session recorded')
 def event(args):
-    s=load(); d=s['tasks'][args.task]; eid=args.id
+    s=load(); d=task_entry(s,args.task); eid=args.id
     if any(x.get('id')==eid for x in d['events']): print('Duplicate event ignored'); return
     d['events'].append({'id':eid,'type':args.type,'from':args.sender,'at':datetime.datetime.now(datetime.timezone.utc).isoformat(),'artifact':args.artifact}); save(s); print('Event recorded')
 def commit(args):
-    s=load(); d=s['tasks'][args.task]
+    s=load(); d=task_entry(s,args.task)
     if d['status']!='COMMITTING': sys.exit('Task must be COMMITTING')
     if not args.files: sys.exit('Explicit task-related paths required')
-    def git(*a): return subprocess.run(['git',*a],text=True,capture_output=True,check=True).stdout.strip()
+    cwd = task_worktree(d) if d.get('workspace')=='worktree' else None
+    if d.get('workspace')=='worktree' and not cwd: sys.exit('Task worktree is missing')
+    # Identity comes from the user's git config only, never from the agent's environment.
+    env = {k:v for k,v in os.environ.items() if k not in ('GIT_AUTHOR_NAME','GIT_AUTHOR_EMAIL','GIT_COMMITTER_NAME','GIT_COMMITTER_EMAIL')}
+    def git(*a): return subprocess.run(['git',*a],text=True,capture_output=True,check=True,cwd=cwd,env=env).stdout.strip()
+    hit = AI_ATTRIBUTION.search(args.message+'\n'+args.body)
+    if hit: sys.exit(f'Commit message must not mention an AI assistant or add co-authors (found {hit.group(0)!r}); the commit is attributed to the user only')
     try:
         git('rev-parse','--show-toplevel'); name=git('config','user.name'); email=git('config','user.email')
         if not name or not email: sys.exit('Configure your own git user.name and user.email first')
+        if AI_ATTRIBUTION.search(name+' '+email): sys.exit(f'git user.name/user.email ({name} <{email}>) is not the user\'s own identity; fix the git config first')
         staged=git('diff','--cached','--name-only')
         if staged: sys.exit('Index already contains staged changes; unstage or handle manually')
-        git('add','--',*args.files)
+        skipped=[f for f in args.files if ignored(f,cwd)]; files=[f for f in args.files if f not in skipped]
+        if skipped: print('Not committed (gitignored): '+', '.join(skipped))
+        if not files: sys.exit('Nothing to commit: every given path is gitignored')
+        git('add','--',*files)
         staged=git('diff','--cached','--name-only')
         if not staged: sys.exit('No staged changes')
         git('commit','-m',args.message,'-m',args.body)
         print(git('rev-parse','HEAD'))
+        if cwd: print(f"Committed on branch {d['branch']} in {cwd}; not merged into your checkout")
     except subprocess.CalledProcessError as exc:
         sys.exit(f'Git failed: {exc.stderr.strip()}')
 # ---------------------------------------------------------------- PR reviews
@@ -149,10 +244,7 @@ def parse_pr(value):
     m = re.fullmatch(r'(?:#|pr-|PR-)?(\d+)', value.strip()) or re.search(r'/pull/(\d+)', value)
     if not m: sys.exit(f'Not a PR number: {value!r} (use 12, #12, pr-12 or a PR URL)')
     return int(m.group(1))
-def worktree_path(n):
-    base = os.environ.get('WORKFLOW_WORKTREE_ROOT') or str(pathlib.Path.home()/'.cache'/'myagenticworkflow'/'worktrees')
-    tag = hashlib.sha1(str(ROOT.resolve()).encode()).hexdigest()[:8]
-    return pathlib.Path(base)/f'{ROOT.resolve().name}-{tag}'/f'pr-{n}'
+def worktree_path(n): return worktree_dir(f'pr-{n}')
 def review_entry(s, n):
     r = s['reviews'].get(f'pr-{n}')
     if not r: sys.exit(f'Unknown review: pr-{n} (run review-start first)')
@@ -257,13 +349,100 @@ def review_cleanup(args):
     if args.purge:
         import shutil; shutil.rmtree(r['scratch'],ignore_errors=True)
     save(s); print(f'pr-{n}: cleaned up')
+# ---------------------------------------------------------------- agents: model, effort, launch, Ctrl+Z guard
+def agent_settings(role, entry=None):
+    out = dict(AGENT_DEFAULTS[role]); out.update(load_config()['agents'].get(role, {}))
+    if entry: out.update((entry.get('agents') or {}).get(role, {}))
+    return out
+def agents(args):
+    s=load(); d=task_entry(s,args.task) if args.task else None
+    print(json.dumps({r:agent_settings(r, d if r in ('developer','tester') else None) for r in ROLES},indent=2))
+def agent_set(args):
+    if args.task and args.role in ('captain','reviewer'): sys.exit('Per-task settings apply to developer and tester only')
+    if not args.reset and args.model is None and args.effort is None: sys.exit('Give --model and/or --effort, or --reset')
+    s=load(); c=load_config()
+    store = task_entry(s,args.task).setdefault('agents',{}) if args.task else c['agents']
+    if args.reset: store.pop(args.role,None)
+    else:
+        e = store.setdefault(args.role,{})
+        if args.model is not None: e['model'] = None if args.model=='default' else args.model
+        if args.effort is not None: e['effort'] = None if args.effort=='default' else args.effort
+    save(s) if args.task else save_config(c)
+    eff = agent_settings(args.role, s['tasks'][args.task] if args.task else None)
+    print(f"{args.role}{' for '+args.task if args.task else ''}: model={eff['model'] or 'Claude Code default'} effort={eff['effort'] or 'Claude Code default'}")
+def launch(args):
+    s=load(); role=args.role; d=r=None
+    if role=='captain':
+        if args.task or args.pr: sys.exit('captain takes no --task/--pr')
+        name, cwd, prompt = 'captain', ROOT.resolve(), args.prompt or CAPTAIN_PROMPT
+    elif role=='reviewer':
+        if not args.pr: sys.exit('reviewer needs --pr N')
+        n=parse_pr(args.pr); r=review_entry(s,n); name, cwd, prompt = f'rev-pr-{n}', pathlib.Path(r['worktree']), args.prompt
+    else:
+        if not args.task: sys.exit(f'{role} needs --task task-NNN')
+        d=task_entry(s,args.task); wt=task_worktree(d)
+        if d.get('workspace')=='worktree' and not wt: sys.exit('Task worktree is missing; it is created by transition READY -> IMPLEMENTING')
+        name = ('dev-' if role=='developer' else 'test-')+args.task.split('-',1)[1]; cwd = wt or ROOT.resolve(); prompt = args.prompt
+    if not prompt: sys.exit('Assignment required: --prompt')
+    name = args.name or name; cfg = load_config(); eff = agent_settings(role, d)
+    cmd = [os.environ.get('WORKFLOW_HC','hc'),'run','--bg','--name',name,'--cwd',str(cwd)]
+    if cfg['ctrl_z_guard'] and not args.no_guard: cmd += ['python3',str(pathlib.Path(__file__).resolve()),'guard']
+    cmd += ['claude','--settings',NO_ATTRIBUTION_SETTINGS]
+    if eff['model']: cmd += ['--model',eff['model']]
+    if eff['effort']: cmd += ['--effort',eff['effort']]
+    cmd.append(prompt)  # prompt stays before --add-dir: that flag is variadic and would swallow it
+    if pathlib.Path(cwd).resolve() != ROOT.resolve(): cmd += ['--add-dir',str(ROOT.resolve())]
+    if args.print:
+        import shlex; print(' '.join(shlex.quote(x) for x in cmd)); return
+    out = run(cmd); print(out)
+    try: address = json.loads(out.splitlines()[-1]).get('address')
+    except (ValueError, IndexError, AttributeError): address = None
+    if address and d is not None: d['sessions'][role]=address; save(s)
+    if address and r is not None: r['session']=address; save(s)
+def guard(argv):
+    """Run an agent so that an accidental Ctrl+Z cannot leave it suspended.
+    Agents started by `hc run` have no shell to `fg` them from, so one Ctrl+Z would freeze the agent for good.
+    The guard runs the agent in its own foreground process group and continues it as soon as it stops."""
+    if not argv: sys.exit('Usage: workflow.py guard COMMAND [ARGS...]')
+    signal.signal(signal.SIGTTOU, signal.SIG_IGN)
+    pid = os.fork()
+    if pid == 0:
+        try:
+            os.setpgid(0, 0)
+            try: os.tcsetpgrp(0, os.getpgrp())
+            except OSError: pass  # no terminal
+            signal.signal(signal.SIGTTOU, signal.SIG_DFL)
+            os.execvp(argv[0], argv)
+        except OSError as exc:
+            sys.stderr.write(f'Cannot run {argv[0]}: {exc}\n'); os._exit(127)
+    try: os.setpgid(pid, pid)
+    except OSError: pass
+    def forward(sig, frame):
+        try: os.kill(pid, sig)
+        except ProcessLookupError: pass
+    for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP, signal.SIGQUIT): signal.signal(sig, forward)
+    while True:
+        try: _, st = os.waitpid(pid, os.WUNTRACED)
+        except InterruptedError: continue
+        if os.WIFSTOPPED(st):
+            try: os.tcsetpgrp(0, pid)
+            except OSError: pass
+            os.killpg(pid, signal.SIGCONT); continue
+        sys.exit(os.WEXITSTATUS(st) if os.WIFEXITED(st) else 128 + os.WTERMSIG(st))
 def main():
+    if sys.argv[1:2] == ['guard']: guard(sys.argv[2:])
     p=argparse.ArgumentParser(); sub=p.add_subparsers(dest='cmd',required=True)
     sub.add_parser('init').set_defaults(fn=init)
     a=sub.add_parser('new'); a.add_argument('title'); a.set_defaults(fn=new)
     a=sub.add_parser('status'); a.add_argument('task',nargs='?'); a.set_defaults(fn=status)
     a=sub.add_parser('transition'); a.add_argument('task'); a.add_argument('to',choices=sorted(STATUSES)); a.add_argument('--approved',action='store_true'); a.add_argument('--captain-approved',action='store_true'); a.add_argument('--note'); a.set_defaults(fn=transition)
     a=sub.add_parser('mode'); a.add_argument('task'); a.add_argument('mode',choices=['light','full']); a.set_defaults(fn=mode)
+    a=sub.add_parser('workspace',help='where the task runs: in the user checkout (one at a time) or in its own worktree and branch (parallel)'); a.add_argument('task'); a.add_argument('workspace',choices=['inplace','worktree']); a.add_argument('--base',help='ref the task branch starts from (default HEAD when implementation starts)'); a.add_argument('--branch',help='task branch name (default task/NNN-slug)'); a.set_defaults(fn=workspace)
+    a=sub.add_parser('task-cleanup',help='remove a finished task worktree; the branch is kept'); a.add_argument('task'); a.add_argument('--force',action='store_true',help='discard uncommitted changes in the worktree'); a.set_defaults(fn=task_cleanup)
+    a=sub.add_parser('parallel',help='show or set how many worktree tasks may run at once'); a.add_argument('n',nargs='?',type=int); a.set_defaults(fn=parallel)
+    a=sub.add_parser('agents',help='show model and effort per role'); a.add_argument('--task'); a.set_defaults(fn=agents)
+    a=sub.add_parser('agent-set',help='set model/effort for a role (project-wide, or for one task with --task)'); a.add_argument('role',choices=ROLES); a.add_argument('--model',help="alias or full model name; 'default' passes no flag"); a.add_argument('--effort',choices=EFFORTS+('default',)); a.add_argument('--task'); a.add_argument('--reset',action='store_true',help='back to the workflow default'); a.set_defaults(fn=agent_set)
+    a=sub.add_parser('launch',help='start an agent with its configured model/effort and the Ctrl+Z guard'); a.add_argument('role',choices=ROLES); a.add_argument('--prompt',help='the assignment (optional for captain)'); a.add_argument('--task'); a.add_argument('--pr'); a.add_argument('--name'); a.add_argument('--no-guard',action='store_true'); a.add_argument('--print',action='store_true',help='print the hc command instead of running it'); a.set_defaults(fn=launch)
     a=sub.add_parser('path'); a.add_argument('task'); a.set_defaults(fn=path)
     a=sub.add_parser('scratch'); a.add_argument('task'); a.set_defaults(fn=scratch)
     a=sub.add_parser('recovery-attempt'); a.add_argument('task'); a.add_argument('role',choices=['developer','tester']); a.set_defaults(fn=attempt)

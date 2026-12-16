@@ -9,6 +9,7 @@ TBD
 ### Execution mode and estimated effort
 Mode: TBD (Light: Developer + Captain review; Full: Developer + independent Tester + Captain review)
 Estimated effort: TBD (rough estimate, not a commitment)
+Workspace: TBD (In place: your checkout, one task at a time; Worktree: own branch and worktree, can run in parallel)
 ### Requirements
 TBD
 ### Architecture and constraints
