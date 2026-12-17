@@ -23,11 +23,16 @@ done
 copy_file "$src/templates/task-command.md" "$target/.claude/commands/task.md"
 copy_file "$src/templates/pr-review-command.md" "$target/.claude/commands/pr-review.md"
 copy_file "$src/templates/list-prs-command.md" "$target/.claude/commands/list-prs.md"
+copy_file "$src/templates/workflow-models-command.md" "$target/.claude/commands/workflow-models.md"
 copy_file "$src/bin/workflow.py" "$target/.workflow/workflow.py"
-if [[ -f "$target/.gitignore" ]]; then
-  if ! grep -qxF '/.workflow/runs/' "$target/.gitignore"; then printf '\n# MyAgenticWorkflow transient agent reports\n/.workflow/runs/\n' >> "$target/.gitignore"; fi
-else
-  printf '# MyAgenticWorkflow transient agent reports\n/.workflow/runs/\n' > "$target/.gitignore"
+# Workflow files and task documents are local by default. The marker line keeps the installer from
+# re-adding an entry the user removed on purpose.
+marker='# MyAgenticWorkflow local files (delete a line below to track that folder; keep this line)'
+if ! grep -qxF "$marker" "$target/.gitignore" 2>/dev/null; then
+  if [[ -s "$target/.gitignore" ]]; then printf '\n' >> "$target/.gitignore"; fi
+  printf '%s\n/.workflow/\n/.agent-tasks/\n' "$marker" >> "$target/.gitignore"
+  tracked="$(cd "$target" && git ls-files -- .workflow .agent-tasks 2>/dev/null | head -1 || true)"
+  if [[ -n "$tracked" ]]; then echo "Note: files already tracked under .workflow/ or .agent-tasks/ stay tracked. To stop tracking them: git rm -r --cached .agent-tasks .workflow"; fi
 fi
 (cd "$target" && python3 .workflow/workflow.py init)
-echo "Installed. Launch Captain: hc run --bg --name captain --cwd '$target' claude 'Read .workflow/captain.md and hc --skill; act as the project Captain.'"
+echo "Installed. Launch Captain: (cd '$target' && python3 .workflow/workflow.py launch captain)"
