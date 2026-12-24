@@ -17,7 +17,7 @@ ROLES = ('captain','developer','tester','reviewer')
 EFFORTS = ('low','medium','high','xhigh','max')
 # None means: pass no flag and let Claude Code use its own default.
 AGENT_DEFAULTS = {'captain':{'model':'sonnet','effort':'medium'}, 'developer':{'model':'opus','effort':'medium'},
-                  'tester':{'model':'opus','effort':'high'}, 'reviewer':{'model':None,'effort':None}}
+                  'tester':{'model':'opus','effort':'high'}, 'reviewer':{'model':'opus','effort':'medium'}}
 DEFAULT_MAX_PARALLEL = 3
 # Git history belongs to the user alone: no assistant name, co-author trailer or "generated with" line.
 AI_ATTRIBUTION = re.compile(r'claude|anthropic|co-authored-by|generated (with|by)|\bAI[- ](assistant|generated)|🤖', re.I)
@@ -370,6 +370,14 @@ def agent_set(args):
     save(s) if args.task else save_config(c)
     eff = agent_settings(args.role, s['tasks'][args.task] if args.task else None)
     print(f"{args.role}{' for '+args.task if args.task else ''}: model={eff['model'] or 'Claude Code default'} effort={eff['effort'] or 'Claude Code default'}")
+def agent_name(prefix, title):
+    """`dev-078.updating-warmup`: the ID plus a hint of the title. hc allows 1-32 of a-z 0-9 - _ . only."""
+    words = [w for w in slugify(title or '').split('-') if w and w != 'untitled']; name = prefix
+    for i, w in enumerate(words):
+        nxt = name + ('.' if i == 0 else '-') + w
+        if len(nxt) > 32: break
+        name = nxt
+    return name[:32]
 def launch(args):
     s=load(); role=args.role; d=r=None
     if role=='captain':
@@ -377,12 +385,12 @@ def launch(args):
         name, cwd, prompt = 'captain', ROOT.resolve(), args.prompt or CAPTAIN_PROMPT
     elif role=='reviewer':
         if not args.pr: sys.exit('reviewer needs --pr N')
-        n=parse_pr(args.pr); r=review_entry(s,n); name, cwd, prompt = f'rev-pr-{n}', pathlib.Path(r['worktree']), args.prompt
+        n=parse_pr(args.pr); r=review_entry(s,n); name, cwd, prompt = agent_name(f'rev-pr-{n}', r.get('title')), pathlib.Path(r['worktree']), args.prompt
     else:
         if not args.task: sys.exit(f'{role} needs --task task-NNN')
         d=task_entry(s,args.task); wt=task_worktree(d)
         if d.get('workspace')=='worktree' and not wt: sys.exit('Task worktree is missing; it is created by transition READY -> IMPLEMENTING')
-        name = ('dev-' if role=='developer' else 'test-')+args.task.split('-',1)[1]; cwd = wt or ROOT.resolve(); prompt = args.prompt
+        name = agent_name(('dev-' if role=='developer' else 'test-')+args.task.split('-',1)[1], d.get('title')); cwd = wt or ROOT.resolve(); prompt = args.prompt
     if not prompt: sys.exit('Assignment required: --prompt')
     name = args.name or name; cfg = load_config(); eff = agent_settings(role, d)
     cmd = [os.environ.get('WORKFLOW_HC','hc'),'run','--bg','--name',name,'--cwd',str(cwd)]
