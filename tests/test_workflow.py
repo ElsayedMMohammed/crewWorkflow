@@ -121,6 +121,60 @@ class V11Tests(WorkflowTests):
             self.run_cmd(d,'transition','task-002','IMPLEMENTING','--approved'); self.assertEqual(active(),'task-002')
             self.assertIn('task-003',self.run_cmd(d,'new','Three').stdout)
             self.run_cmd(d,'transition','task-003','CANCELLED','--note','dup'); self.assertEqual(active(),'task-002')
+    TEMPLATE=(SCRIPT.parents[1]/'templates'/'task-template.md').read_text()
+    def finish(self, d, task, fill=None):
+        """Drive a light in-place task to COMMITTING; optionally fill in its summary."""
+        self.run_cmd(d,'mode',task,'light'); self.run_cmd(d,'workspace',task,'inplace'); self.run_cmd(d,'transition',task,'READY')
+        self.run_cmd(d,'transition',task,'IMPLEMENTING','--approved'); self.run_cmd(d,'transition',task,'CAPTAIN_REVIEW')
+        self.run_cmd(d,'transition',task,'COMMITTING','--captain-approved')
+        if fill:
+            doc=pathlib.Path(self.run_cmd(d,'path',task).stdout.strip()); text=doc.read_text()
+            for field,value in fill.items():
+                line=next(l for l in text.splitlines() if l.startswith(f'- {field}:')); text=text.replace(line,f'- {field}: {value}')
+            doc.write_text(text)
+    def test_summary_required_and_lessons_search(self):
+        with tempfile.TemporaryDirectory() as d:
+            root=pathlib.Path(d); (root/'.workflow').mkdir(); (root/'.workflow'/'task-template.md').write_text(self.TEMPLATE); self.run_cmd(d,'init')
+            self.run_cmd(d,'new','Warmup schedule for training'); self.finish(d,'task-001')
+            refused=self.run_cmd(d,'transition','task-001','COMPLETED',ok=False).stderr
+            self.assertIn('Summary and lessons',refused); self.assertIn('Dead ends',refused)
+            doc=pathlib.Path(self.run_cmd(d,'path','task-001').stdout.strip()); text=doc.read_text()
+            for field,value in {'Outcome':'Linear warmup added.','Dead ends':'Cosine warmup diverged at high LR.','Limitations':'None','Lessons':'Keep warmup under 5% of steps.','Keywords':'warmup, scheduler'}.items():
+                line=next(l for l in text.splitlines() if l.startswith(f'- {field}:')); text=text.replace(line,f'- {field}: {value}')
+            doc.write_text(text); self.run_cmd(d,'transition','task-001','COMPLETED')
+            self.run_cmd(d,'new','Export classifier'); self.finish(d,'task-002',{'Outcome':'Exported as joblib.','Dead ends':'None','Limitations':'CPU only.','Lessons':'None','Keywords':'export'})
+            self.run_cmd(d,'transition','task-002','COMPLETED'); self.run_cmd(d,'new','Still a draft')
+            overview=self.run_cmd(d,'lessons').stdout  # one line per finished task, drafts without a summary left out
+            self.assertIn('task-001 [COMPLETED] Warmup schedule for training: Linear warmup added.',overview); self.assertIn('task-002',overview); self.assertNotIn('task-003',overview)
+            hit=self.run_cmd(d,'lessons','warmup').stdout
+            self.assertIn('Cosine warmup diverged',hit); self.assertNotIn('joblib',hit); self.assertNotIn('Follow-ups',hit)
+            self.assertIn('No task summaries match',self.run_cmd(d,'lessons','kubernetes').stdout)
+    def test_old_template_exempt_from_summary_check(self):
+        with tempfile.TemporaryDirectory() as d:
+            root=pathlib.Path(d); (root/'.workflow').mkdir(); (root/'.workflow'/'task-template.md').write_text('# {{TASK_ID}}\n### Lessons and follow-ups\nUse the cache.\n'); self.run_cmd(d,'init')
+            self.run_cmd(d,'new','Legacy'); self.finish(d,'task-001'); self.run_cmd(d,'transition','task-001','COMPLETED')
+            self.assertIn('Use the cache.',self.run_cmd(d,'lessons','cache').stdout)
+    def test_status_is_compact(self):
+        import json
+        with tempfile.TemporaryDirectory() as d:
+            self.fixture(d); self.run_cmd(d,'new','Done one'); self.finish(d,'task-001'); self.run_cmd(d,'transition','task-001','COMPLETED'); self.run_cmd(d,'new','Open one')
+            for i in range(8): self.run_cmd(d,'event','task-002','NOTE','dev',f'e{i}')
+            out=json.loads(self.run_cmd(d,'status').stdout)
+            self.assertEqual(list(out['tasks']),['task-002']); self.assertEqual(out['counts'],{'COMPLETED':1,'DRAFT':1})
+            self.assertEqual(sorted(json.loads(self.run_cmd(d,'status','--all').stdout)['tasks']),['task-001','task-002'])
+            one=json.loads(self.run_cmd(d,'status','task-002').stdout); self.assertEqual(len(one['events']),5); self.assertEqual(one['earlier_events'],3)
+            self.assertEqual(len(json.loads(self.run_cmd(d,'status','task-002','--events').stdout)['events']),8)
+    def test_runs_size_and_clean(self):
+        with tempfile.TemporaryDirectory() as d:
+            self.fixture(d); root=pathlib.Path(d); self.run_cmd(d,'new','Big'); self.run_cmd(d,'new','Running')
+            for t in ('task-001','task-002'):
+                s=pathlib.Path(self.run_cmd(d,'scratch',t).stdout.strip()); (s/'developer-report.md').write_text('report'); (s/'data').mkdir(); (s/'data'/'tiles.bin').write_bytes(b'x'*300000)
+            self.finish(d,'task-001'); self.run_cmd(d,'transition','task-001','COMPLETED'); big=root/'.workflow/runs/task-001'
+            self.assertIn('task-001',self.run_cmd(d,'runs').stdout); self.assertIn('COMPLETED',self.run_cmd(d,'runs').stdout)
+            self.assertIn('Nothing was deleted',self.run_cmd(d,'runs-clean','task-001','--data-only').stdout); self.assertTrue((big/'data'/'tiles.bin').exists())  # dry run
+            self.run_cmd(d,'runs-clean','task-002','--yes',ok=False); self.run_cmd(d,'runs-clean',ok=False)  # unfinished task refused; a target is required
+            self.run_cmd(d,'runs-clean','task-001','--data-only','--yes'); self.assertFalse((big/'data').exists()); self.assertTrue((big/'developer-report.md').exists())
+            self.run_cmd(d,'runs-clean','--finished','--yes'); self.assertFalse(big.exists()); self.assertTrue((root/'.workflow/runs/task-002/data/tiles.bin').exists())
     def test_scratch(self):
         with tempfile.TemporaryDirectory() as d:
             self.fixture(d); self.run_cmd(d,'new','Report')

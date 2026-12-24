@@ -104,11 +104,109 @@ def new(args):
     TASKS.mkdir(exist_ok=True); template=(ROOT/'.workflow'/'task-template.md').read_text()
     main_taskfile(t,s).write_text(template.replace('{{TASK_ID}}',t).replace('{{TITLE}}',args.title).replace('{{DATE}}',datetime.date.today().isoformat()))
     save(s); print(t)
+FINISHED = {'COMPLETED','CANCELLED'}
 def status(args):
+    """Compact by design: Captain reads this instead of state.json, which grows with every task."""
     s=load()
     if args.task:
-        print(json.dumps(s['tasks'].get(args.task,{}),indent=2)); return
-    print(json.dumps({'active_task':s['active_task'],'tasks':{k:v['status'] for k,v in s['tasks'].items()},'worktree_tasks':{k:{'status':v['status'],'branch':v.get('branch'),'worktree':v.get('worktree')} for k,v in s['tasks'].items() if v.get('workspace')=='worktree' and v['status'] in WORKING|{'BLOCKED'}},'reviews':{k:{'status':v['status'],'verdict':v.get('verdict')} for k,v in s['reviews'].items()}},indent=2))
+        d=dict(task_entry(s,args.task)); ev=d.get('events',[])
+        if not args.events and len(ev)>5: d['events']=ev[-5:]; d['earlier_events']=len(ev)-5  # full history: --events
+        print(json.dumps(d,indent=2)); return
+    tasks=s['tasks']; counts={}
+    for v in tasks.values(): counts[v['status']]=counts.get(v['status'],0)+1
+    brief=lambda k,v: {'title':v.get('title',''),'status':v['status'],'mode':v.get('mode'),'workspace':v.get('workspace'),**({'branch':v['branch']} if v.get('workspace')=='worktree' and v.get('branch') else {})}
+    out={'active_task':s['active_task'],'counts':counts,
+         'tasks':{k:(brief(k,v) if not args.all else {'title':v.get('title',''),'status':v['status']}) for k,v in tasks.items() if args.all or v['status'] not in FINISHED},
+         'reviews':{k:{'status':v['status'],'verdict':v.get('verdict')} for k,v in s['reviews'].items() if args.all or v['status']!='CLOSED'}}
+    if not args.all: out['note']='open tasks only; --all lists finished ones too'
+    print(json.dumps(out,indent=2))
+# ---------------------------------------------------------------- task summaries and lessons
+LESSON_HEADINGS = ('Summary and lessons','Lessons and follow-ups')  # current template, pre-V1.5 template
+def lessons_section(text):
+    """The task document's summary-and-lessons section, or None. Ends at the next heading of the same or a higher level."""
+    for title in LESSON_HEADINGS:
+        m = re.search(r'^(#{2,4})[ \t]+'+re.escape(title)+r'[^\n]*\n', text, re.M)
+        if not m: continue
+        nxt = re.search(r'^#{1,%d}[ \t]' % len(m.group(1)), text[m.end():], re.M)
+        return title, text[m.end(): m.end()+nxt.start() if nxt else len(text)].strip()
+    return None
+def lessons_missing(body):
+    """Names of the summary fields that are still empty or placeholders."""
+    missing=[]
+    for field in ('Outcome','Dead ends','Limitations','Lessons'):
+        m = re.search(r'^[-*][ \t]*\**'+field+r'[^:\n]*:\**[ \t]*(.*(?:\n(?![-*][ \t]*\**[A-Z][^:\n]*:).*)*)', body, re.M)
+        value = (m.group(1) if m else '').strip()
+        if not value or re.match(r'(pending|tbd)\b', value, re.I): missing.append(field)  # template placeholder still there
+    return missing
+def lessons(args):
+    """Search earlier tasks' summaries so a new task can start from what was already learned."""
+    s=load(); words=[w.lower() for w in args.keywords]; found=[]
+    for t,d in s['tasks'].items():
+        f=taskfile(t,s)
+        if not f.exists(): continue
+        sec=lessons_section(f.read_text(errors='replace'))
+        if not sec or not sec[1] or re.match(r'(pending|tbd)\b', sec[1], re.I): continue
+        if sec[0]==LESSON_HEADINGS[0] and 'Outcome' in lessons_missing(sec[1]): continue  # not written yet
+        hay=(d.get('title','')+'\n'+sec[1]).lower(); hits=sum(hay.count(w) for w in words)
+        if words and not hits: continue
+        found.append((hits,t,d,f,sec[1]))
+    found.sort(key=lambda x:(-x[0],x[1]) if words else (x[1],))
+    if not found: print('No task summaries'+(' match: '+' '.join(args.keywords) if words else ' yet')); return
+    if not words or args.list:  # one line per task keeps the overview small; pass keywords to read the full text
+        for hits,t,d,f,body in found:
+            m=re.search(r'^[-*][ \t]*\**Outcome[^:\n]*:\**[ \t]*(.+)', body, re.M); line=(m.group(1) if m else body.splitlines()[0]).strip()
+            print(f"{t} [{d['status']}] {d.get('title','')}: {line[:200]}")
+        return
+    for hits,t,d,f,body in found[:args.limit]:
+        print(f"## {t} — {d.get('title','')} [{d['status']}]\n{f}\n{body}\n")
+    if len(found)>args.limit: print(f'({len(found)-args.limit} more match; raise --limit or use --list)')
+# ---------------------------------------------------------------- scratch size and cleanup
+def tree_size(p):
+    total=0
+    for root,dirs,files in os.walk(p):
+        for f in files:
+            try: total+=os.lstat(os.path.join(root,f)).st_size
+            except OSError: pass
+    return total
+def human(n):
+    for unit in ('B','KB','MB','GB'):
+        if n<1024 or unit=='GB': return f'{n:.0f} {unit}' if unit=='B' else f'{n:.1f} {unit}'
+        n/=1024
+def is_report(p): return p.is_file() and p.suffix.lower()=='.md'
+def run_status(s, name):
+    if name in s['tasks']: return s['tasks'][name]['status']
+    if name in s['reviews']: return 'review '+s['reviews'][name]['status']
+    return 'unknown'
+def runs(args):
+    """Disk use of each scratch directory, largest first."""
+    s=load(); base=ROOT/'.workflow'/'runs'; rows=[]
+    for d in (sorted(base.iterdir()) if base.is_dir() else []):
+        if not d.is_dir(): continue
+        total=tree_size(d); reports=sum(f.stat().st_size for f in d.iterdir() if is_report(f)); rows.append((total,d.name,reports))
+    rows.sort(reverse=True); grand=sum(r[0] for r in rows)
+    print(f'{human(grand)} in {len(rows)} scratch directories under .workflow/runs/')
+    for total,name,reports in rows[:None if args.all else 15]:
+        print(f'{human(total):>10}  {name:<12} {run_status(s,name):<16} reports {human(reports)}, other data {human(total-reports)}')
+    if not args.all and len(rows)>15: print(f'... {len(rows)-15} smaller ones (--all)')
+def runs_clean(args):
+    """Delete scratch of finished tasks. Dry run unless --yes. --data-only keeps the top-level .md reports."""
+    import shutil
+    s=load(); base=ROOT/'.workflow'/'runs'
+    if bool(args.names)==bool(args.finished): sys.exit('Name tasks/reviews to clean, or pass --finished for every COMPLETED/CANCELLED task and CLOSED review')
+    names=args.names or [d.name for d in sorted(base.iterdir()) if d.is_dir() and run_status(s,d.name) in ('COMPLETED','CANCELLED','review CLOSED')] if base.is_dir() else []
+    freed=0
+    for name in names:
+        d=base/name; st=run_status(s,name)
+        if '/' in name or name in ('.','..') or not d.is_dir(): sys.exit(f'No scratch directory: {name}')
+        if st not in ('COMPLETED','CANCELLED','review CLOSED') and not args.force: sys.exit(f'{name} is {st}; only finished work is cleaned (pass --force to override)')
+        targets=[p for p in d.iterdir() if not (args.data_only and is_report(p))] if args.data_only else [d]
+        size=sum(tree_size(p) if p.is_dir() and not p.is_symlink() else p.lstat().st_size for p in targets); freed+=size
+        print(f"{'delete' if args.yes else 'would delete'} {human(size):>10}  {name}"+(' (data only, reports kept)' if args.data_only else ''))
+        if args.yes:
+            for p in targets:
+                if p.is_dir() and not p.is_symlink(): shutil.rmtree(p)
+                else: p.unlink()
+    print(f"{'Freed' if args.yes else 'Would free'} {human(freed)}"+('' if args.yes else '. Nothing was deleted; add --yes to delete.'))
 def transition(args):
     s=load(); t=args.task; d=task_entry(s,t)
     old=d['status']; new=args.to
@@ -121,6 +219,10 @@ def transition(args):
     if new=='COMMITTING' and not args.captain_approved: sys.exit('Requires --captain-approved: Captain reviewed implementation')
     if new=='CAPTAIN_REVIEW' and old=='IMPLEMENTING' and d.get('mode')!='light': sys.exit('Only light mode can skip independent validation')
     if new=='CANCELLED' and not args.note: sys.exit('Requires --note: reason for cancelling')
+    if new=='COMPLETED':
+        doc=taskfile(t,s); sec=lessons_section(doc.read_text(errors='replace')) if doc.exists() else None
+        gaps=lessons_missing(sec[1]) if sec and sec[0]==LESSON_HEADINGS[0] else []  # documents from older templates are exempt
+        if gaps: sys.exit(f"Fill in 'Summary and lessons' in {doc} first (still empty: {', '.join(gaps)}). Write 'None' where there is nothing to report.")
     if starting and not inplace:
         limit = load_config()['max_parallel']; running = [k for k,v in s['tasks'].items() if k!=t and v.get('workspace')=='worktree' and v['status'] in WORKING|{'BLOCKED'}]
         if len(running) >= limit: sys.exit(f"Parallel limit reached ({limit}): {', '.join(running)} (change with workflow.py parallel N)")
@@ -442,7 +544,10 @@ def main():
     p=argparse.ArgumentParser(); sub=p.add_subparsers(dest='cmd',required=True)
     sub.add_parser('init').set_defaults(fn=init)
     a=sub.add_parser('new'); a.add_argument('title'); a.set_defaults(fn=new)
-    a=sub.add_parser('status'); a.add_argument('task',nargs='?'); a.set_defaults(fn=status)
+    a=sub.add_parser('status',help='compact overview of open tasks, or one task'); a.add_argument('task',nargs='?'); a.add_argument('--all',action='store_true',help='include finished tasks and closed reviews'); a.add_argument('--events',action='store_true',help='full event history of the task'); a.set_defaults(fn=status)
+    a=sub.add_parser('lessons',help='summaries and lessons of earlier tasks; keywords print the full text of the best matches'); a.add_argument('keywords',nargs='*'); a.add_argument('--list',action='store_true',help='one line per match'); a.add_argument('--limit',type=int,default=5); a.set_defaults(fn=lessons)
+    a=sub.add_parser('runs',help='disk use of scratch directories'); a.add_argument('--all',action='store_true'); a.set_defaults(fn=runs)
+    a=sub.add_parser('runs-clean',help='delete scratch of finished tasks (dry run unless --yes)'); a.add_argument('names',nargs='*'); a.add_argument('--finished',action='store_true',help='every COMPLETED/CANCELLED task and CLOSED review'); a.add_argument('--data-only',action='store_true',help='keep the top-level .md reports'); a.add_argument('--force',action='store_true',help='allow unfinished tasks'); a.add_argument('--yes',action='store_true',help='really delete'); a.set_defaults(fn=runs_clean)
     a=sub.add_parser('transition'); a.add_argument('task'); a.add_argument('to',choices=sorted(STATUSES)); a.add_argument('--approved',action='store_true'); a.add_argument('--captain-approved',action='store_true'); a.add_argument('--note'); a.set_defaults(fn=transition)
     a=sub.add_parser('mode'); a.add_argument('task'); a.add_argument('mode',choices=['light','full']); a.set_defaults(fn=mode)
     a=sub.add_parser('workspace',help='where the task runs: in the user checkout (one at a time) or in its own worktree and branch (parallel)'); a.add_argument('task'); a.add_argument('workspace',choices=['inplace','worktree']); a.add_argument('--base',help='ref the task branch starts from (default HEAD when implementation starts)'); a.add_argument('--branch',help='task branch name (default task/NNN-slug)'); a.set_defaults(fn=workspace)

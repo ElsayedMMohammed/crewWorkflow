@@ -1,6 +1,6 @@
-# MyAgenticWorkflow — V1.4
+# MyAgenticWorkflow — V1.5
 
-Claude Code + Herdr App / herdr-core (`hc`) workflow scaffold. Captain coordinates; **Developer always implements** in both Light and Full modes. Full mode adds independent Tester validation. V1.2 added **PR listing** (`/list-prs`) and **PR review** (`/pr-review #N`) through a Reviewer agent. V1.4 adds parallel tasks in separate worktrees, a model and effort setting per role, protection against accidental Ctrl+Z, task cancellation, and a way back to planning from BLOCKED.
+Claude Code + Herdr App / herdr-core (`hc`) workflow scaffold. Captain coordinates; **Developer always implements** in both Light and Full modes. Full mode adds independent Tester validation. V1.2 added **PR listing** (`/list-prs`) and **PR review** (`/pr-review #N`) through a Reviewer agent. V1.4 adds parallel tasks in separate worktrees, a model and effort setting per role, protection against accidental Ctrl+Z, task cancellation, and a way back to planning from BLOCKED. V1.5 adds a summary with lessons per task, searchable from new tasks, plus scratch size reporting and cleanup.
 
 ## Requirements
 Python 3.9+, Git, Claude Code (`claude`), Herdr App / herdr-core (`hc`). Verify `hc --skill` on your machine. PR features also need the GitHub CLI, authenticated (`gh auth status`), and a GitHub `origin` remote.
@@ -45,6 +45,28 @@ Automatic Captain startup on workspace creation is not yet implemented.
 - From BLOCKED a task can resume, go back to planning (DRAFT or READY, which frees the in-place slot and needs fresh approval), or be abandoned as CANCELLED. DRAFT and READY tasks can also be cancelled. Cancelling requires a `--note` with the reason and is final.
 - Git and GitHub output is attributed to your account only: no mention of Claude or any AI assistant, no `Co-Authored-By` or "Generated with" lines. `workflow.py commit` rejects such messages and takes the author from your Git config, and `workflow.py launch` starts agents with Claude Code's own attribution turned off.
 - Captain reviews and commits locally using the user's Git identity, **never pushes**. The Git helper is a guard, not a security sandbox.
+
+## Task summaries and lessons
+Every task document ends with a **Summary and lessons** section: outcome, dead ends, limitations, lessons and keywords. Captain fills it in from the agents' reports before a task can be marked COMPLETED (the CLI refuses while a field is empty), and also when a started task is cancelled.
+
+```bash
+python3 .workflow/workflow.py lessons                    # one line per earlier task
+python3 .workflow/workflow.py lessons warmup scheduler   # full summaries of the best matches (--limit N, --list)
+```
+
+When you start a new task, Captain searches these with a few keywords, lists the related earlier tasks in the new spec with the lessons that apply, warns you about a dead end the task would repeat, and points the Developer at those documents. You can ask for it directly with `/task lessons <keywords>`. Documents written with the older template ("Lessons and follow-ups") are searched too and are not held to the new fields.
+
+## Disk use
+`.workflow/runs/task-NNN/` is for agent reports. Agents are told to keep bulky generated data out of its top level: it goes where your `context.md` says data belongs, or into `runs/task-NNN/data/`.
+
+```bash
+python3 .workflow/workflow.py runs                                  # size per task, largest first
+python3 .workflow/workflow.py runs-clean task-055 --data-only       # dry run: shows what would be freed, keeps the .md reports
+python3 .workflow/workflow.py runs-clean task-055 --data-only --yes # really delete
+python3 .workflow/workflow.py runs-clean --finished --yes           # everything of COMPLETED/CANCELLED tasks and CLOSED reviews
+```
+
+Cleanup only touches finished work unless you pass `--force`, and Captain asks you before deleting. Disk size does not cost agents any context. What does is `.workflow/state.json`, which grows with every task, so Captain reads `workflow.py status` (open tasks only; `--all` for everything) and never the file itself.
 
 ## Parallel tasks and worktrees
 Each task runs in one of two workspaces, chosen per task and approved by you:
@@ -105,7 +127,7 @@ python3 .workflow/workflow.py launch developer --task task-001 --prompt '<assign
 python3 .workflow/workflow.py task-cleanup task-001 [--force]
 python3 .workflow/workflow.py parallel [N]
 python3 .workflow/workflow.py scratch task-001
-python3 .workflow/workflow.py status task-001
+python3 .workflow/workflow.py status [task-001] [--all] [--events]
 python3 .workflow/workflow.py transition task-001 CANCELLED --note 'superseded by task-004'
 
 # PRs
