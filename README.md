@@ -28,7 +28,7 @@ cd /absolute/path/to/repo
 python3 .workflow/workflow.py launch captain          # add --print to see the hc command without running it
 ```
 
-This runs `hc run --bg --name captain` with Captain's configured model and effort and the Ctrl+Z guard.
+This runs `hc run --bg --name captain` with Captain's configured model and effort and the Ctrl+Z guard. Task agents are named after their task so you can tell them apart in `hc ls`: `dev-078.updating-warmup`, `test-078.updating-warmup`, `rev-pr-12.fix-cache-eviction`. Herdr allows only lowercase letters, digits, `-`, `_` and `.` in names, up to 32 characters, so the title is shortened to whole words that fit.
 
 Automatic Captain startup on workspace creation is not yet implemented.
 
@@ -63,7 +63,7 @@ For a worktree task:
 Tasks created before V1.4 that are already in progress keep running in place. A task that has not started yet needs a workspace before it can start.
 
 ## Models and effort
-Defaults: Captain `sonnet`/`medium`, Developer `opus`/`medium`, Tester `opus`/`high`. The Reviewer uses Claude Code's own default unless you set one. Settings are stored in `.workflow/config.json`; per-task overrides are stored with the task.
+Defaults: Captain `sonnet`/`medium`, Developer `opus`/`medium`, Tester `opus`/`high`. Reviewer `opus`/`medium`. Settings are stored in `.workflow/config.json`; per-task overrides are stored with the task.
 
 ```bash
 python3 .workflow/workflow.py agents [--task task-001]                 # show effective settings
@@ -81,7 +81,7 @@ An agent started by `hc run` has no shell behind it, so one Ctrl+Z used to leave
 - **`/list-prs`** lists open PRs in two groups: *your reviews* (by your `gh` login: review requested from you or your teams, or already reviewed by you) and *other open PRs*. Each PR gets `#N Title` and a 1–2 sentence description. Read-only.
 - **`/pr-review #N`** runs a Reviewer on that PR:
   1. Captain runs `workflow.py review-start N`. This fetches the PR into private refs (`refs/workflow/pr/N/{head,base}`) and creates a detached worktree **outside** your repo (`~/.cache/myagenticworkflow/worktrees/...`, override with `WORKFLOW_WORKTREE_ROOT`). Your working tree and any in-flight task are not touched.
-  2. Captain launches Reviewer `rev-pr-N` in that worktree (`workflow.py launch reviewer --pr N`) and returns control to you.
+  2. Captain launches a Reviewer (named `rev-pr-N.<short-title>`) in that worktree (`workflow.py launch reviewer --pr N`) and returns control to you.
   3. The Reviewer:
      - reads the PR and the project context
      - summarizes the changes in plain language

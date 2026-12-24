@@ -364,7 +364,7 @@ class ParallelAndAgentTests(unittest.TestCase):
         import json
         a = json.loads(self.run_cmd('agents').stdout)
         self.assertEqual(a['captain'], {'model': 'sonnet', 'effort': 'medium'}); self.assertEqual(a['developer'], {'model': 'opus', 'effort': 'medium'})
-        self.assertEqual(a['tester'], {'model': 'opus', 'effort': 'high'})
+        self.assertEqual(a['tester'], {'model': 'opus', 'effort': 'high'}); self.assertEqual(a['reviewer'], {'model': 'opus', 'effort': 'medium'})
         self.run_cmd('agent-set', 'developer', '--model', 'sonnet'); self.run_cmd('agent-set', 'tester', '--effort', 'turbo', ok=False)
         self.run_cmd('new', 'A'); self.run_cmd('agent-set', 'developer', '--effort', 'xhigh', '--task', 'task-001')
         self.run_cmd('agent-set', 'captain', '--effort', 'high', '--task', 'task-001', ok=False)
@@ -384,12 +384,15 @@ class ParallelAndAgentTests(unittest.TestCase):
         self.run_cmd('launch', 'developer', '--task', 'task-001', ok=False)  # assignment required
         self.run_cmd('launch', 'tester', '--task', 'task-001', '--prompt', 'Validate it')
         argv = json.loads(self.hc_log.read_text())
-        self.assertEqual(argv[:6], ['run', '--bg', '--name', 'test-001', '--cwd', wt])
+        self.assertEqual(argv[:6], ['run', '--bg', '--name', 'test-001.thing', '--cwd', wt])
         tail = argv[argv.index('claude'):]
         self.assertEqual(json.loads(tail[2])['attribution'], {'commit': '', 'pr': ''}); del tail[1:3]  # Claude Code's own trailers are off
         self.assertEqual(tail, ['claude', '--model', 'opus', '--effort', 'high', 'Validate it', '--add-dir', str(self.repo.resolve())])
         self.assertEqual(argv[argv.index('claude') - 1], 'guard')
         self.assertEqual(self.state()['tasks']['task-001']['sessions']['tester'], 't42')
+        self.run_cmd('new', 'Updating warmup: schedule & LR for the very long cosine phase!')
+        name = self.run_cmd('launch', 'developer', '--task', 'task-002', '--print', '--prompt', 'x').stdout.split('--name ')[1].split()[0]
+        self.assertEqual(name, 'dev-002.updating-warmup-schedule'); self.assertLessEqual(len(name), 32)  # hc name rules
         self.run_cmd('launch', 'developer', '--task', 'task-001', '--no-guard', '--prompt', 'Build it')
         self.assertNotIn('guard', json.loads(self.hc_log.read_text()))
 
