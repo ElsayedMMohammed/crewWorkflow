@@ -32,5 +32,12 @@ Pending
 Pending
 ### Decisions and challenges
 Pending
-### Lessons and follow-ups
+### Summary and lessons
+Written for someone starting a related task later. Required before COMPLETED; write "None" where there is nothing to report.
+- Outcome: Pending (what was delivered and what was not, 1–3 sentences)
+- Dead ends: Pending (what was tried and did not work, and why, so nobody repeats it)
+- Limitations: Pending (known gaps, untested areas, assumptions that may not hold)
+- Lessons: Pending (what a related task should do differently or reuse)
+- Keywords: Pending (components, techniques, datasets; used to find this task again)
+### Follow-ups
 Pending
